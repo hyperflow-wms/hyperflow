@@ -12,11 +12,11 @@ var fs = require('fs'),
     pathTool = require('path'),
     //toobusy = require('toobusy'),
     shortid = require('shortid'),
-    Mustache = require('mustache'),
     RemoteJobConnector = require('./connector'),
     StreamRemoteJobConnector = require('./connector').StreamRemoteJobConnector,
     startCompletionLoop = require('./connector').startCompletionLoop,
     addJobResultFunctions = require('./jobResult').addJobResultFunctions,
+    renderVars = require('./renderVars').renderVars,
     clog = require('../common/consoleLogger'),
     rcl;
 
@@ -93,7 +93,7 @@ exports.init = function(redisClient) {
             // 1. render '{{var}}' variables in the workflow file
             var renderedWf=data;
             if (config.vars) {
-                renderedWf = Mustache.render(data, config.vars);
+                renderedWf = renderVars(data, config.vars);
                 //onsole.log(renderedWf);
             }
             // 2. parse workflow to JSON

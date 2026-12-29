@@ -39,6 +39,7 @@ jobs:
       # k8sAdmissionController.js requires @kubernetes/client-node; the test
       # replaces exactly those with stubs, so a dependency required by any
       # other file fails it. tests/makePush.js needs only make and sh.
+      # tests/renderVars.js reaches only wflib/renderVars.js.
       # tests/functions.js is deliberately not run: it asserts synchronously on
       # an asynchronous notification and has failed since before this workflow.
       - name: Connector regression tests
@@ -47,6 +48,8 @@ jobs:
         run: node tests/k8sJobSubmit.js
       - name: Image tag tests
         run: node tests/makePush.js
+      - name: Workflow variable tests
+        run: node tests/renderVars.js
 
   build:
     needs: [ test ]

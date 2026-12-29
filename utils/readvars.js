@@ -1,4 +1,4 @@
-// readVars: small utility that reads variables to be used in rendering of the worklow JSON (using "mustache" for templating)
+// readVars: small utility that reads variables to be used in rendering of the workflow JSON (see wflib/renderVars.js)
 //   @param configFilePaths -- JSON config files to read variables from
 //   @param additionalVars -- variables read and passed by the caller (e.g. from command line parameters) -- will be included in the final array of variables
 // format: array ['name=value', 'name=value', 'name=value']
