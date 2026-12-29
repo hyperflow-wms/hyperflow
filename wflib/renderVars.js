@@ -14,13 +14,14 @@
 // Returns the text with each '{{name}}' replaced by the variable's value,
 // inserted as it is, or by an empty string if the variable is not set. A name
 // consists of the characters A-Z a-z 0-9 _ . - and may have white space around
-// it. Any other tag, such as '{{#name}}' or '{{{name}}}', throws an error. A
-// tag that is never closed, or has a brace within its text, is left as it is.
+// it. Any other '{{' in the text, such as in '{{#name}}', '{{{name}}}' or
+// '{{name}', throws an error that quotes the 30 characters from there on.
 function renderVars(text, vars) {
-    // The '\{' alternative matches triple braces, so that the error names the whole tag.
-    return text.replace(/\{\{(\{[^{}]*\}?|[^{}]*)\}\}/g, (tag, name) => {
-        name = name.trim();
-        if (!/^[\w.-]+$/.test(name)) throw new Error("Unsupported tag " + tag + " in the workflow file");
+    // The optional group leaves 'name' undefined for a '{{' that starts no variable.
+    return text.replace(/\{\{(?:\s*([\w.-]+)\s*\}\})?/g, (tag, name, offset) => {
+        if (name === undefined) {
+            throw new Error("Unsupported or unclosed tag in the workflow file: " + text.slice(offset, offset + 30));
+        }
         return Object.hasOwn(vars, name) ? vars[name] ?? "" : "";
     });
 }
