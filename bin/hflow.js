@@ -28,7 +28,7 @@ if (opts['--submit']) {
 if (opts.fetch) {
     require('../common/fetchDataset.js').fetchDataset(opts['<package>'], opts['<folder>']).catch(function(err) {
         console.error(err.message);
-        process.exit(1);
+        process.exitCode = 1; // process.exit() could cut a long message in a pipe
     });
     return;
 }

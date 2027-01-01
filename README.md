@@ -104,7 +104,7 @@ Use a new folder for each package and for each new version of it. Two versions h
 
 With an address, `workflow.json` appears in the folder last, after all other files. Without one, only the exit code tells whether the package is complete: it is 0 if all files are there. If a fetch fails or is interrupted, the next call fetches only what is missing. Only one fetch at a time may run for a folder.
 
-When the package is complete, the command notes this in the subfolder `.dataset`. A later call with the same address, or without an address, then ends at once and does not use the network. It checks the files that lie beside the description, and whether all images are there. If one is missing, it is fetched. The call does not read the images, so it does not notice if one is changed. To have them checked again, delete `.dataset`. The first call with another address of the same package makes one request, for the description.
+When the package is complete, the command notes this in the subfolder `.dataset`. A later call with the same address, or without an address, then ends at once and does not use the network. It checks the files that lie beside the description, and whether all images are there. If none is missing, the call does not read the images, so it does not notice if one is changed. If one is missing, it is fetched, and so is any other with a wrong SHA-256. To have all images checked, delete `.dataset`. The first call with another address of the same package makes one request, for the description.
 
 #### Downloads
 Four files are downloaded at a time. If an image has several addresses, they are tried in their order. If none works, all are tried again after 1 s, and a third time after 5 s. An address that answers with HTTP status 403 or 404 is not tried again. A try fails if
@@ -113,6 +113,8 @@ Four files are downloaded at a time. If an image has several addresses, they are
 * the connection breaks, or no data arrives for 60 seconds;
 * the SHA-256 is wrong;
 * the description has no SHA-256 for the file, and a web page (`text/html`) arrives.
+
+If a server does not say how long a file is, a connection that ends early is not always noticed. Then only a SHA-256 in the description shows that the file is not complete.
 
 If a file fails, the command goes on with the others, but after 20 failed files it starts no new one. Then it ends with exit code 1 and an error that has the name, an address and the reason for each failed file.
 

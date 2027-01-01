@@ -29,9 +29,13 @@ function request(url, idleMs) {
         // The DSS archive drops a request without a User-Agent
         const options = { timeout: idleMs, headers: { 'User-Agent': 'node' } };
         let stream = (/^https:/i.test(url) ? https : http).get(url, options, (response) => {
-            stream = response; // its reader gets the error of a timeout only from the response itself
+            stream = response; // its reader gets an error only from the response itself
             resolve(response);
-        }).on('error', reject).on('timeout', () => stream.destroy(Error(`no data arrived for ${idleMs / 1000} s`)))
+        }).on('error', (err) => {
+            reject(err);
+            // Without a length, a response that breaks off would seem complete. A complete one may still be read.
+            if (!stream.complete) stream.destroy(err);
+        }).on('timeout', () => stream.destroy(Error(`no data arrived for ${idleMs / 1000} s`)))
             .on('close', () => reject(Error('the connection was closed without an answer'))); // no effect after one
     });
 }
@@ -190,8 +194,10 @@ async function fetchDataset(source, folder, idleMs = 60000, pauseMs = 1000) {
             fs.writeFileSync(path.join(state, DESCRIPTION), description);
             fs.renameSync(path.join(state, DESCRIPTION), stored);
         }
-        await fetchFiles(files.filter(({ name }) => name !== WORKFLOW));
-        if (!failed.length) await fetchFiles(files.filter(({ name }) => name === WORKFLOW));
+        // The files beside the description that are there were checked above. They stay, also if they change now.
+        const wanted = files.filter(({ name, isImage }) => isImage || !fs.existsSync(at(name)));
+        await fetchFiles(wanted.filter(({ name }) => name !== WORKFLOW));
+        if (!failed.length) await fetchFiles(wanted.filter(({ name }) => name === WORKFLOW));
         if (failed.length) {
             throw Error(`these files failed (after ${MAX_FAILED}, no new one is started):\n${failed.join('\n')}`);
         }

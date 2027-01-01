@@ -277,6 +277,10 @@ async function main() {
             response.writeHead(101, { connection: 'Upgrade', upgrade: 'other' }).end()],
         ['has a wrong checksum', 'SHA-256', (response, content) => response.end(content + 'x')],
         ['breaks off', '', (response, content) => startAnswer(response, content, () => response.destroy())],
+        ['breaks off in an answer without a length', 'ECONNRESET', ({ socket }, content) =>
+            // The first part has to be read before the reset. Together, Node can take them for a normal end.
+            socket.write(`HTTP/1.1 200 OK\r\n\r\n${content.slice(0, 3)}`, () =>
+                sleep(50).then(() => setImmediate(() => socket.resetAndDestroy())))],
         ['stalls before the answer', 'no data', () => {}],
         ['stalls during the answer', 'no data', startAnswer],
     ];
@@ -301,6 +305,26 @@ async function main() {
             });
         }
     }
+
+    await test('a connection that is reset after the last byte of a file: the file is complete', async () => {
+        // Which size is read whole, but not yet written at the reset, depends on the version of Node.
+        const images = [130000, 200000].map((size) => [`i${size}.fits`, 'x'.repeat(size), [`/archive/${size}.fits`], null]);
+        const source = publish('montage/reset/v1', [['workflow.json', workflow], ...images]), folder = newFolder();
+        fault = (name, response, content) => {
+            const { socket } = response; // the response has none when it is finished
+            return name.startsWith('i') && response.end(content, () => sleep(50).then(() => socket.resetAndDestroy()));
+        };
+        const { write } = fs;
+        fs.write = (...args) => setTimeout(() => write(...args), 200); // a slow disk
+        try {
+            await fetchDataset(source, folder);
+        } finally {
+            fs.write = write;
+        }
+        for (const [name, content] of images) {
+            assert.ok(listing(folder)[name] === content, name + ' is not complete');
+        }
+    });
 
     async function closedPort() {
         const closed = net.createServer().listen(0, '127.0.0.1');
@@ -446,6 +470,21 @@ async function main() {
         await fetchDataset(address, folder);
         assert.deepStrictEqual(counts(), Object.fromEntries(everything.map((name) => [name, 1])));
         assert.deepStrictEqual(listing(folder), complete);
+    });
+
+    await test('files beside the description that are changed during the fetch are kept', async () => {
+        const images = [0, 1, 2, 3, 4].map((i) => [`i${i}.fits`, `image ${i}`, [`/archive/ji${i}.fits.gz`]]);
+        const source = publish('montage/edit/v1', [['workflow.json', workflow], ...images, ['tables.tbl', 'a table']]);
+        const folder = folderWith({ 'workflow.json': workflow, 'tables.tbl': 'a table' });
+        fs.writeFileSync(path.join(folder, DESCRIPTION), published[`/montage/edit/v1/${DESCRIPTION}`]);
+        const edited = { 'workflow.json': 'my workflow', 'tables.tbl': 'my table' };
+        fault = (name) => {
+            if (name === 'i0.fits') for (const file in edited) fs.writeFileSync(path.join(folder, file), edited[file]);
+            return false;
+        };
+        await fetchDataset(source, folder);
+        assert.deepStrictEqual(counts(), Object.fromEntries([DESCRIPTION, ...images.map(([name]) => name)].map((name) => [name, 1])));
+        for (const file in edited) assert.strictEqual(listing(folder)[file], edited[file]);
     });
 
     await test('a symbolic link to an image counts as the image', async () => {
