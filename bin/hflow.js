@@ -8,6 +8,7 @@ Usage:\n\
     hflow recover <persistence-log> [-p <plugin_module_name> ...] [--var=<name=value> ...]\n\
     hflow start-server [-p <plugin_module_name> ...]\n\
     hflow send <wf_id> ( <signal_file> | -d <signal_data> ) [-p <plugin_module_name> ...]\n\
+    hflow fetch <address> <folder>\n\
     hflow -h | --help | --version";
 
 var opts = docopt(doc);
@@ -20,6 +21,15 @@ if (opts['--version']) {
 
 if (opts['--submit']) {
     hflowSubmit(opts);
+    return;
+}
+
+// wfRun.js connects to Redis, which this command does not need
+if (opts.fetch) {
+    require('../common/fetchDataset.js').fetchDataset(opts['<address>'], opts['<folder>']).catch(function(err) {
+        console.error(err.message);
+        process.exit(1);
+    });
     return;
 }
 

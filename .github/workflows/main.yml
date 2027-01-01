@@ -40,6 +40,7 @@ jobs:
       # replaces exactly those with stubs, so a dependency required by any
       # other file fails it. tests/makePush.js needs only make and sh.
       # tests/renderVars.js reaches only wflib/renderVars.js.
+      # tests/fetchDataset.js reaches only common/fetchDataset.js and needs tar.
       # tests/functions.js is deliberately not run: it asserts synchronously on
       # an asynchronous notification and has failed since before this workflow.
       - name: Connector regression tests
@@ -50,6 +51,8 @@ jobs:
         run: node tests/makePush.js
       - name: Workflow variable tests
         run: node tests/renderVars.js
+      - name: Data set fetch tests
+        run: node tests/fetchDataset.js
 
   build:
     needs: [ test ]
