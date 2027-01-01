@@ -8,7 +8,6 @@ var fs = require('fs'),
     rcl = redisURL ? redis.createClient(redisURL): redis.createClient(),
     wflib = require('../wflib').init(rcl),
     Engine = require('../engine2'),
-    async = require('async'),
     readVars = require('../utils/readvars.js'),
     glob = require('glob'),
     clog = require('./consoleLogger');
@@ -24,47 +23,19 @@ function load_plugin(plugins, plugin_name) {
     }
 }
 
-function append_file(filename, contents, cb) {
-    fs.appendFile(filename, contents, function (err) {
-        if (err) {
-            clog.error("Error appending to file! " + err);
-            cb(err);
+// Opens a log file and returns an event listener that appends each event to it as one line.
+// It writes synchronously, because the process can end, or be killed, at any time.
+function logTo(filename) {
+    var file = fs.openSync(filename, 'a');
+    return function () {
+        try {
+            // unlike writeSync, appendFileSync repeats a write that was cut short
+            fs.appendFileSync(file, JSON.stringify(arguments) + '\n');
+        } catch (err) { // not thrown, because a task function that reported its result could catch it
+            clog.error("Cannot write to", filename + ":", err);
+            process.exit(1);
         }
-        cb();
-    });
-}
-
-function handle_writes(entries, cb) {
-    var data = {};
-    var writes = [];
-
-    entries.forEach(function (entry) {
-        var filename = entry["filename"];
-        var contents = entry["args"];
-
-        if (filename in data) {
-            data[filename] += contents + '\n';
-        } else {
-            data[filename] = contents + '\n';
-        }
-    });
-
-    for (var filename in data) {
-        if (data.hasOwnProperty(filename)) {
-            writes.push(function (cb) {
-                    append_file(filename, data[filename], cb);
-                }
-            );
-        }
-    }
-
-    async.parallel(writes, function (err) {
-        if (err) {
-            cb(err);
-            return;
-        }
-        cb();
-    });
+    };
 }
 
 
@@ -110,9 +81,6 @@ function hflowRun(opts, runCb) {
         wfDirFull; // logged in the persistence journal
 
     var wfVars = readVars([], opts['--var']);
-
-    // for writing writes provenance logs etc.
-    var cargo = async.cargo(handle_writes, 5000);
 
     if (opts['-p']) {
         opts['<plugin_module_name>'].forEach((plugin_name) => load_plugin(plugins, plugin_name));
@@ -207,13 +175,7 @@ function hflowRun(opts, runCb) {
                 if (!pathtool.isAbsolute(provenance_output)) {
                     provenance_output = pathtool.join(process.cwd(), provenance_output);
                 }
-                engine.eventServer.on('prov', function() {
-                    cargo.push( { "filename": provenance_output, "args": JSON.stringify(arguments)}, function(err) {
-                        if (err) {
-                            clog.error("cargo errror! " + err);
-                        }
-                    });
-                });
+                engine.eventServer.on('prov', logTo(provenance_output));
             }
 
             if (opts['--persist']) { // enable persistence of workflow execution state
@@ -223,13 +185,7 @@ function hflowRun(opts, runCb) {
                 var logFileName = (wfName ? wfName: 'wf').concat('.' + date + ".log");
                 clog.info("Persistence log:", logFileName);
                 var persistlog=pathtool.join(wfDirFull, logFileName);
-                engine.eventServer.on('persist', function() {
-                    cargo.push( { "filename": persistlog, "args": JSON.stringify(arguments) }, function(err) {
-                        if (err) {
-                            clog.error("cargo errror! " + err);
-                        }
-                    });
-                });
+                engine.eventServer.on('persist', logTo(persistlog));
             }
 
             // we persist the full workflow directory path and execution options used to run the workflow

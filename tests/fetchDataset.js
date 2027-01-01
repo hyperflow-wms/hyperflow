@@ -5,7 +5,8 @@
  * single files: an error, a broken or a stalled connection. To interrupt a
  * fetch, the module runs in a child process, which is killed when the server
  * sees the request for a certain file, or when files are half done.
- * The last test checks the usage text of bin/hflow.js, which has that command.
+ * The last tests check the usage text of bin/hflow.js, which has that command,
+ * and the logs that common/wfRun.js writes for the command 'hflow run'.
  * Self-contained: needs no installed dependencies and no network.
  * Run with:  node tests/fetchDataset.js
  */
@@ -840,6 +841,58 @@ async function main() {
         const wrong = usage.split('\n').filter((line) => /[<>]/.test(line.replace(/<[^<>]*>/g, '')));
         assert.deepStrictEqual(wrong, []);
     });
+
+    // ---- the logs of hflow run ----
+
+    // Runs a workflow with the real common/wfRun.js. The modules that need installed packages have
+    // stand-ins. That of the engine emits three events for each log and ends after endMs.
+    const RUN = `
+        const Module = require('module'), { EventEmitter } = require('events'), load = Module._load;
+        const [wfRun, opts, endMs] = process.argv.slice(1);
+        const standIns = {
+            redis: { createClient: () => ({ select: (db, done) => done() }) },
+            glob: { sync: () => [] },
+            '../wflib': { init: () => ({ createInstanceFromFile: (file, url, config, done) => done(null, 1, {}) }) },
+            '../engine2': function(config, wflib, wfId, done) {
+                this.eventServer = new EventEmitter();
+                this.runInstance = () => {
+                    for (const n of [1, 2, 3]) {
+                        for (const log of ['persist', 'prov']) this.eventServer.emit(log, [log, n]);
+                    }
+                    if (endMs === '0') this.syncCb();
+                    else setTimeout(this.syncCb, endMs);
+                };
+                setImmediate(done);
+            },
+        };
+        Module._load = function(request, parent) {
+            return parent && parent.filename === wfRun && standIns[request] || load.apply(this, arguments);
+        };
+        require(wfRun).hflowRun(JSON.parse(opts));`;
+
+    // Each log has to hold exactly its own events, in order.
+    async function writesLogs(options, endMs) {
+        const folder = folderWith({ 'workflow.json': '' });
+        const opts = JSON.stringify({ '<workflow_dir_or_file>': folder, ...options });
+        const child = spawn(process.execPath,
+            ['-e', RUN, path.join(__dirname, '..', 'common', 'wfRun.js'), opts, String(endMs)],
+            { cwd: folder, stdio: ['ignore', 'ignore', 'inherit'] });
+        children.push(child);
+        assert.deepStrictEqual(await once(child, 'exit'), [0, null]);
+        const lines = (log, ...first) => [...first, [log, 1], [log, 2], [log, 3]]
+            .map((event) => JSON.stringify({ 0: event }) + '\n').join('');
+        const written = Object.entries(listing(folder))
+            .map(([name, content]) => [name.replace(/^wf\.[\d-]+\.log$/, 'wf.<time>.log'), content]);
+        assert.deepStrictEqual(Object.fromEntries(written), {
+            'workflow.json': '',
+            'wf.<time>.log': lines('persist', ['info', folder, opts]),
+            ...(options['--log-provenance'] && { 'provenance_log.txt': lines('prov') }),
+        });
+    }
+    await test('hflow run with both logs: each has exactly its own entries, in order', () =>
+        writesLogs({ '--persist': true, '--log-provenance': true }, 200));
+    await test('hflow run that ends right after the last entries: the log has all entries', () =>
+        writesLogs({ '--persist': true }, 0));
 
     process.exit(failed ? 1 : 0);
 }
