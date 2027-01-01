@@ -1,51 +1,79 @@
 /**
- * Gets the input of a workflow from a web address, for `hflow fetch`.
+ * Gets the files of a workflow package, for `hflow fetch`.
  *
- * At the address lie the files of a data set and their description in the
- * RO-Crate format, which has the SHA-256 of each file. 'workflow.json' is the
- * last file to appear in the folder; just before it, the description is stored
- * in '.dataset'. So a folder is complete if it has both and 'workflow.json'
- * has the SHA-256 from the stored description.
+ * A package is a folder with 'workflow.json', small files that its tasks read,
+ * and 'ro-crate-metadata.json', a description in the RO-Crate format that lists
+ * every file. An input image is listed by its web address and may be missing.
+ *
+ * '.dataset' in the folder belongs to this module. It has the partial downloads
+ * and, after a complete fetch, the file 'complete' with the SHA-256 of the
+ * description and the address of the package, if there was one.
  */
 const fs = require('fs'), http = require('http'), https = require('https'), path = require('path');
-const { execFileSync } = require('child_process');
 const { createHash } = require('crypto');
-const { text } = require('stream/consumers');
+const { buffer } = require('stream/consumers');
 const { pipeline } = require('stream/promises');
 const { setTimeout: sleep } = require('timers/promises');
 
 const DESCRIPTION = 'ro-crate-metadata.json', WORKFLOW = 'workflow.json';
+const MAX_REDIRECTS = 5, MAX_FAILED = 20; // no new download starts after so many failed files
 
 // The message is empty if a host has several addresses and none accepts the connection.
 const reason = (err) => err.message || err.code;
 
-// Resolves to the response. Each request has its own connection, since the
-// server may close a shared one while an archive is unpacked.
-function get(url, idleMs) {
+const isAddress = (value) => typeof value === 'string' && /^https?:\/\//i.test(value);
+
+// Resolves to the response, with any status.
+function request(url, idleMs) {
     return new Promise((resolve, reject) => {
-        let stream = (/^https:/i.test(url) ? https : http).get(url, { agent: false, timeout: idleMs }, (response) => {
+        // The DSS archive drops a request without a User-Agent
+        const options = { timeout: idleMs, headers: { 'User-Agent': 'node' } };
+        let stream = (/^https:/i.test(url) ? https : http).get(url, options, (response) => {
             stream = response; // its reader gets the error of a timeout only from the response itself
-            if (response.statusCode === 200) return resolve(response);
-            response.destroy();
-            // S3 answers 403 for a missing file if the public may not list the bucket
-            const hint = response.statusCode === 403 ? ', missing or not public' : '';
-            reject(Error(`HTTP status ${response.statusCode}${hint}`));
+            resolve(response);
         }).on('error', reject).on('timeout', () => stream.destroy(Error(`no data arrived for ${idleMs / 1000} s`)))
             .on('close', () => reject(Error('the connection was closed without an answer'))); // no effect after one
     });
 }
 
-// 'read' gets the response and returns a promise. A failure of it is a failed try.
-async function download(url, idleMs, pauseMs, read) {
-    const pauses = [pauseMs, 5 * pauseMs]; // between the 3 tries
-    for (let n = 0; ; n++) {
-        try {
-            return await read(await get(url, idleMs));
-        } catch (err) {
-            if (n === pauses.length) throw err;
-            console.error(`${url}: ${reason(err)}, trying again in ${pauses[n] / 1000} s`);
-            await sleep(pauses[n]);
+// Resolves to the response with the file, after redirects.
+async function get(url, idleMs) {
+    for (let n = 0; n <= MAX_REDIRECTS; n++) {
+        const response = await request(url, idleMs);
+        const { statusCode, headers: { location } } = response;
+        if (statusCode === 200) return response;
+        response.destroy();
+        if (![301, 302, 303, 307, 308].includes(statusCode) || !location) {
+            // S3 answers 403 for a missing file if the public may not list the bucket
+            const hint = statusCode === 403 ? ', missing or not public' : '';
+            throw Object.assign(Error(`HTTP status ${statusCode}${hint}`), { gone: [403, 404].includes(statusCode) });
         }
+        url = new URL(location, url);
+    }
+    throw Error(`more than ${MAX_REDIRECTS} redirects`);
+}
+
+// Tries the addresses of a file in turn, 3 times. 'read' gets the response and
+// returns a promise. A failure of it is a failed try.
+async function download({ urls, sum }, idleMs, pauseMs, read) {
+    for (const pause of [pauseMs, 5 * pauseMs, null]) {
+        let error;
+        for (const url of urls) {
+            try {
+                const response = await get(url, idleMs);
+                if (sum === undefined && /^text\/html/i.test(response.headers['content-type'])) {
+                    response.destroy();
+                    throw Error('a web page came instead of the file');
+                }
+                return await read(response);
+            } catch (err) {
+                error = Error(`${url}: ${reason(err)}`);
+                if (err.gone) urls = urls.filter((other) => other !== url);
+            }
+        }
+        if (!urls.length || pause === null) throw error;
+        console.error(`${error.message}, trying the file again in ${pause / 1000} s`);
+        await sleep(pause);
     }
 }
 
@@ -55,66 +83,121 @@ async function sha256(file) {
     return hash.digest('hex');
 }
 
-// Returns the names and the SHA-256 of the files in the description, workflow.json last.
+// A symbolic link to a file is one too.
+const isFile = (name) => fs.existsSync(name) && fs.statSync(name).isFile();
+
+// A file without a SHA-256 in the description is right if it is there.
+const isRight = async (file, sum) => isFile(file) && (sum === undefined || await sha256(file) === sum);
+
+// Returns the files in the description. An image has its own web addresses, any
+// other file lies beside the description, at 'address' if the package has one.
 function listFiles(description, address) {
     const entries = new Map(JSON.parse(description)['@graph'].map((entry) => [entry['@id'], entry]));
-    const { identifier, hasPart = [] } = entries.get('./') || {};
-    if (!address.endsWith('/' + identifier)) throw Error(`the address does not end with the identifier ${identifier}`);
-    const files = [].concat(hasPart).map(({ '@id': name }) => ({ name, sum: (entries.get(name) || {}).sha256 }));
-    for (const { name, sum } of files) {
-        if (!/^[\w-][\w.-]*$/.test(name)) throw Error(`the file name ${name} is not allowed`);
-        if (typeof sum !== 'string' || !/^[0-9a-f]{64}$/.test(sum)) {
+    const { hasPart = [] } = entries.get('./') || {}, names = new Set([DESCRIPTION]);
+    const files = [].concat(hasPart).map(({ '@id': id }) => {
+        const entry = entries.get(id), isImage = isAddress(id);
+        if (!entry) throw Error(`the description lists ${id}, but has no entry for it`);
+        const name = isImage ? entry.localPath : id, sum = entry.sha256, contentUrl = [].concat(entry.contentUrl || []);
+        if (typeof name !== 'string' || !/^[\w-][\w.-]*$/.test(name)) {
+            throw Error(`the file name ${name} of ${id} is not allowed`);
+        }
+        if (names.has(name)) throw Error(`the file name ${name} of ${id} is taken by another file`);
+        names.add(name);
+        if (sum !== undefined && (typeof sum !== 'string' || !/^[0-9a-f]{64}$/.test(sum))) {
             throw Error(`the SHA-256 of ${name} in the description is not 64 characters 0-9 and a-f`);
         }
+        const urls = !isImage ? [`${address}/${name}`] : contentUrl.length ? contentUrl : [id];
+        if (isImage && !urls.every(isAddress)) throw Error(`an address of ${name} is not an http or https address`);
+        return { name, sum, isImage, urls };
+    });
+    if (!files.some(({ name, isImage }) => name === WORKFLOW && !isImage)) {
+        throw Error(`the description does not list ${WORKFLOW} as a file beside it`);
     }
-    if (!files.some(({ name }) => name === WORKFLOW)) throw Error(`the description does not list ${WORKFLOW}`);
-    return files.sort((a, b) => (a.name === WORKFLOW) - (b.name === WORKFLOW));
+    return files;
 }
 
 /**
- * Fetches a data set into a folder that has no workflow.json. Does nothing if
- * the folder has the complete data set. Every error names the address.
+ * Puts a complete workflow package into a folder, or completes the package in
+ * a folder. Files that are there and right are kept. Ends at once if a former
+ * call has completed the package and all files are there. Every error names the source.
  *
- * @param {string} address  - address of the data set, ends with its identifier
- * @param {string} folder   - is created if it does not exist
- * @param {number} [idleMs] - a download that gets no data for so long is broken
+ * @param {string} source    - web address of the package, or the folder that has it
+ * @param {string} [folder]  - where a package from the web goes, is created if it does not exist
+ * @param {number} [idleMs]  - a download that gets no data for so long is broken
  * @param {number} [pauseMs] - pause after the first try of a file; after the second it is 5 times as long
  */
-async function fetchDataset(address, folder, idleMs = 60000, pauseMs = 1000) {
-    const base = address.replace(/\/+$/, ''), workflow = path.join(folder, WORKFLOW);
-    const stored = path.join(folder, '.dataset', DESCRIPTION), part = path.join(folder, '.dataset', 'part');
-    let url = base;
+async function fetchDataset(source, folder, idleMs = 60000, pauseMs = 1000) {
+    const address = folder == null ? '' : source.replace(/\/+$/, '');
+    const at = (name) => path.join(folder ?? source, name), stored = at(DESCRIPTION);
+    const state = at('.dataset'), mark = path.join(state, 'complete');
+    const failed = []; // a line for each file
+
+    async function fetchFile({ name, sum, urls }) {
+        const part = path.join(state, name + '.part');
+        await download({ urls, sum }, idleMs, pauseMs, async (response) => {
+            await pipeline(response, fs.createWriteStream(part));
+            if (!await isRight(part, sum)) throw Error('wrong SHA-256');
+            fs.renameSync(part, at(name));
+        });
+    }
+
+    // Fetches the files that are not there or wrong, 4 at a time.
+    const fetchFiles = (files) => Promise.all([1, 2, 3, 4].map(async () => {
+        while (files.length && failed.length < MAX_FAILED) {
+            const file = files.shift();
+            try {
+                if (!await isRight(at(file.name), file.sum)) await fetchFile(file);
+            } catch (err) {
+                failed.push(`${file.name}: ${reason(err)}`);
+            }
+        }
+    }));
+
     try {
-        if (fs.existsSync(workflow)) {
-            let expected; // stays undefined if no description of this data set is stored
-            try { expected = listFiles(fs.readFileSync(stored, 'utf8'), base).pop().sum; } catch (err) { }
-            if (await sha256(workflow) === expected) return;
-            throw Error(`${workflow} is not from a complete fetch of this data set, nothing was changed`);
+        if (folder == null && isAddress(source)) throw Error('the folder for the package is not given');
+        if (folder != null && !isAddress(address)) throw Error('the address has to start with http:// or https://');
+        let description = fs.existsSync(stored) ? fs.readFileSync(stored) : null;
+        const [markedSum, markedAddress] = fs.existsSync(mark) ? fs.readFileSync(mark, 'utf8').split('\n') : [];
+        const isComplete = description && markedSum === await sha256(stored);
+        if (!description && !address) throw Error(`${stored} is missing`);
+        if (!description && fs.existsSync(at(WORKFLOW))) {
+            throw Error(`${at(WORKFLOW)} is there without ${DESCRIPTION}, nothing was changed`);
         }
-        url = `${base}/${DESCRIPTION}`;
-        const description = await download(url, idleMs, pauseMs, text);
-        const files = listFiles(description, base);
-        fs.rmSync(stored, { force: true });
-        fs.mkdirSync(path.dirname(stored), { recursive: true });
-        for (const { name, sum } of files) {
-            url = `${base}/${name}`;
-            await download(url, idleMs, pauseMs, async (response) => {
-                await pipeline(response, fs.createWriteStream(part));
-                if (await sha256(part) !== sum) throw Error('wrong SHA-256');
-            });
-            if (name.endsWith('.tar')) {
-                execFileSync('tar', ['-xof', '.dataset/part'], { cwd: folder, stdio: 'inherit' });
-                fs.rmSync(part);
-                continue;
+        if (address && !(isComplete && markedAddress === address)) {
+            const published = await download({ urls: [`${address}/${DESCRIPTION}`] }, idleMs, pauseMs, buffer);
+            if (description && !description.equals(published)) {
+                throw Error(`${stored} differs from the one at the address, nothing was changed`);
             }
-            if (name === WORKFLOW) { // everything else is in place
-                fs.writeFileSync(stored + '.new', description);
-                fs.renameSync(stored + '.new', stored);
-            }
-            fs.renameSync(part, path.join(folder, name));
+            description = published;
         }
+
+        const files = listFiles(description, address);
+        for (const { name, sum } of files.filter(({ isImage }) => !isImage)) {
+            const isThere = fs.existsSync(at(name));
+            if (!isThere && !address) throw Error(`${at(name)} is missing`);
+            if (isThere && !await isRight(at(name), sum)) {
+                throw Error(`${at(name)} is not a file or has a wrong SHA-256, nothing was changed`);
+            }
+        }
+        if (isComplete && files.every(({ name }) => isFile(at(name)))) {
+            if (address && markedAddress !== address) fs.writeFileSync(mark, `${markedSum}\n${address}`);
+            return;
+        }
+
+        fs.rmSync(state, { recursive: true, force: true });
+        fs.mkdirSync(state, { recursive: true });
+        if (!fs.existsSync(stored)) {
+            fs.writeFileSync(path.join(state, DESCRIPTION), description);
+            fs.renameSync(path.join(state, DESCRIPTION), stored);
+        }
+        await fetchFiles(files.filter(({ name }) => name !== WORKFLOW));
+        if (!failed.length) await fetchFiles(files.filter(({ name }) => name === WORKFLOW));
+        if (failed.length) {
+            throw Error(`these files failed (after ${MAX_FAILED}, no new one is started):\n${failed.join('\n')}`);
+        }
+        fs.writeFileSync(mark, `${await sha256(stored)}\n${address}`);
     } catch (err) {
-        throw Error(`${url}: ${reason(err)}`);
+        throw Error(`cannot fetch ${source}: ${reason(err)}`);
     }
 }
 
