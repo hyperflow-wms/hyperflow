@@ -5,6 +5,7 @@
  * single files: an error, a broken or a stalled connection. To interrupt a
  * fetch, the module runs in a child process, which is killed when the server
  * sees the request for a certain file, or when files are half done.
+ * The last test checks the usage text of bin/hflow.js, which has that command.
  * Self-contained: needs no installed dependencies and no network.
  * Run with:  node tests/fetchDataset.js
  */
@@ -828,6 +829,17 @@ async function main() {
             assert.deepStrictEqual(requests, [DESCRIPTION]);
         });
     }
+
+    // ---- the usage text ----
+
+    // docopt refuses valid commands when a > is missing. The file is read as text, since running it
+    // needs docopt.
+    await test('in the usage text of bin/hflow.js, each < has its > in the same line', () => {
+        const program = fs.readFileSync(path.join(__dirname, '..', 'bin', 'hflow.js'), 'utf8');
+        const usage = program.match(/var doc = "([^"]*)"/)[1];
+        const wrong = usage.split('\n').filter((line) => /[<>]/.test(line.replace(/<[^<>]*>/g, '')));
+        assert.deepStrictEqual(wrong, []);
+    });
 
     process.exit(failed ? 1 : 0);
 }
