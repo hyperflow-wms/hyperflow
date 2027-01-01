@@ -12,6 +12,7 @@ const { execFileSync } = require('child_process');
 const { createHash } = require('crypto');
 const { text } = require('stream/consumers');
 const { pipeline } = require('stream/promises');
+const { setTimeout: sleep } = require('timers/promises');
 
 const DESCRIPTION = 'ro-crate-metadata.json', WORKFLOW = 'workflow.json';
 
@@ -35,13 +36,15 @@ function get(url, idleMs) {
 }
 
 // 'read' gets the response and returns a promise. A failure of it is a failed try.
-async function download(url, idleMs, read) {
-    for (let n = 1; ; n++) {
+async function download(url, idleMs, pauseMs, read) {
+    const pauses = [pauseMs, 5 * pauseMs]; // between the 3 tries
+    for (let n = 0; ; n++) {
         try {
             return await read(await get(url, idleMs));
         } catch (err) {
-            if (n === 3) throw err;
-            console.error(`${url}: ${reason(err)}, trying again`);
+            if (n === pauses.length) throw err;
+            console.error(`${url}: ${reason(err)}, trying again in ${pauses[n] / 1000} s`);
+            await sleep(pauses[n]);
         }
     }
 }
@@ -60,7 +63,9 @@ function listFiles(description, address) {
     const files = [].concat(hasPart).map(({ '@id': name }) => ({ name, sum: (entries.get(name) || {}).sha256 }));
     for (const { name, sum } of files) {
         if (!/^[\w-][\w.-]*$/.test(name)) throw Error(`the file name ${name} is not allowed`);
-        if (!sum) throw Error(`the description has no SHA-256 for ${name}`);
+        if (typeof sum !== 'string' || !/^[0-9a-f]{64}$/.test(sum)) {
+            throw Error(`the SHA-256 of ${name} in the description is not 64 characters 0-9 and a-f`);
+        }
     }
     if (!files.some(({ name }) => name === WORKFLOW)) throw Error(`the description does not list ${WORKFLOW}`);
     return files.sort((a, b) => (a.name === WORKFLOW) - (b.name === WORKFLOW));
@@ -73,8 +78,9 @@ function listFiles(description, address) {
  * @param {string} address  - address of the data set, ends with its identifier
  * @param {string} folder   - is created if it does not exist
  * @param {number} [idleMs] - a download that gets no data for so long is broken
+ * @param {number} [pauseMs] - pause after the first try of a file; after the second it is 5 times as long
  */
-async function fetchDataset(address, folder, idleMs = 60000) {
+async function fetchDataset(address, folder, idleMs = 60000, pauseMs = 1000) {
     const base = address.replace(/\/+$/, ''), workflow = path.join(folder, WORKFLOW);
     const stored = path.join(folder, '.dataset', DESCRIPTION), part = path.join(folder, '.dataset', 'part');
     let url = base;
@@ -86,13 +92,13 @@ async function fetchDataset(address, folder, idleMs = 60000) {
             throw Error(`${workflow} is not from a complete fetch of this data set, nothing was changed`);
         }
         url = `${base}/${DESCRIPTION}`;
-        const description = await download(url, idleMs, text);
+        const description = await download(url, idleMs, pauseMs, text);
         const files = listFiles(description, base);
         fs.rmSync(stored, { force: true });
         fs.mkdirSync(path.dirname(stored), { recursive: true });
         for (const { name, sum } of files) {
             url = `${base}/${name}`;
-            await download(url, idleMs, async (response) => {
+            await download(url, idleMs, pauseMs, async (response) => {
                 await pipeline(response, fs.createWriteStream(part));
                 if (await sha256(part) !== sum) throw Error('wrong SHA-256');
             });

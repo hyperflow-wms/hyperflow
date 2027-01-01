@@ -20,7 +20,9 @@ const os = require('os');
 const path = require('path');
 
 const MODULE = path.join(__dirname, '..', 'common', 'fetchDataset.js');
-const { fetchDataset } = require(MODULE);
+// The pauses between the tries are short here.
+const fetchDataset = (address, folder, idleMs, pauseMs = 1) =>
+    require(MODULE).fetchDataset(address, folder, idleMs, pauseMs);
 
 const DESCRIPTION = 'ro-crate-metadata.json';
 const SHORT_LIMIT = 300; // ms without data, for the tests in which the source stalls
@@ -181,6 +183,15 @@ async function main() {
         await fetchDataset(address, folder);
         assert.strictEqual(requests.filter((name) => name === 'tables.tbl').length, 3);
         assert.deepStrictEqual(listing(folder), complete);
+    });
+
+    await test('a pause follows the first try, and one five times as long the second', async () => {
+        const times = [];
+        fault = (name, response) => times.push(performance.now()) && response.writeHead(503).end();
+        await fails(fetchDataset(address, newFolder(), undefined, 60), address, 'status 503');
+        assert.strictEqual(times.length, 3);
+        // A timer can end up to 1 ms early.
+        [60, 300].forEach((pause, i) => assert.ok(times[i + 1] - times[i] >= pause - 2, `pause ${i + 1} is too short`));
     });
 
     const startAnswer = (response, content, then) => {
@@ -356,11 +367,14 @@ async function main() {
         ['without a list of files', 'workflow.json', (graph) => { delete graph[1].hasPart; }],
         ['without the entry of a listed file', 'tables.tbl', (graph) => { graph.pop(); }],
         ['without the checksum of a listed file', 'tables.tbl', (graph) => { delete graph[4].sha256; }],
+        ['with a checksum in capitals', 'tables.tbl', (_, table) => { table.sha256 = table.sha256.toUpperCase(); }],
+        ['with a checksum that is too short', 'tables.tbl', (_, table) => { table.sha256 = table.sha256.slice(1); }],
+        ['with a checksum in a list', 'tables.tbl', (_, table) => { table.sha256 = [table.sha256]; }],
     ];
     for (const [what, text, change] of incomplete) {
         await test(`a description ${what} is refused, nothing is changed`, async () => {
             const bad = 'montage/bad/v1', description = describe(bad, files);
-            change(description['@graph']);
+            change(description['@graph'], description['@graph'][4]);
             await refuses(publish(bad, files, description), newFolder(), text);
             assert.deepStrictEqual(requests, [DESCRIPTION]);
         });
