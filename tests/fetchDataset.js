@@ -880,10 +880,12 @@ async function main() {
         require(wfRun).hflowRun(JSON.parse(opts));`;
 
     // Returns the exit code, the error output and, of a run that succeeded, what the stand-ins received.
+    // HF_VAR_ variables of the caller would change the variables of the workflow and the messages.
     function hflowRun(folder, opts, endMs = 0) {
+        const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('HF_VAR_')));
         const { status, stdout, stderr } = spawnSync(process.execPath,
             ['-e', RUN, path.join(__dirname, '..', 'common', 'wfRun.js'), JSON.stringify(opts), String(endMs)],
-            { cwd: folder, encoding: 'utf8', timeout: 30000 });
+            { cwd: folder, env, encoding: 'utf8', timeout: 30000 });
         return { status, stderr, ...(status === 0 && JSON.parse(stdout.trim().split('\n').at(-1))) };
     }
     const recover = (folder, log, vars) =>
@@ -911,7 +913,7 @@ async function main() {
     await test('hflow run that ends right after the last entries: the log has all entries', () =>
         writesLogs({ '--persist': true }, 0));
 
-    await test('hflow recover drops half an entry at the end of the log, and refuses one in the middle', () => {
+    await test('hflow recover drops half an entry at the end of the log, not a whole one, and refuses one in the middle', () => {
         const folder = folderWith({}), half = entry('fired', 1, 2, 4, ['lost']).slice(0, -5);
         const log = entry('info', folder, '{}') + entry('fired', 1, 2, 3, ['kept']);
         fs.writeFileSync(path.join(folder, 'end.log'), log + half);
@@ -919,6 +921,9 @@ async function main() {
         assert.strictEqual(status, 0, stderr);
         assert.deepStrictEqual(config.recoveryData.outputs, { '2_3': ['kept'] });
         assert.match(stderr, /^.*end\.log.*\n$/); // one line
+        fs.writeFileSync(path.join(folder, 'whole.log'), log + entry('fired', 1, 2, 4, ['last']).trimEnd());
+        const whole = recover(folder, 'whole.log');
+        assert.deepStrictEqual([whole.stderr, whole.config.recoveryData.outputs], ['', { '2_3': ['kept'], '2_4': ['last'] }]);
         fs.writeFileSync(path.join(folder, 'middle.log'), log + half + '\n' + entry('fired', 1, 2, 5, ['later']));
         const refused = recover(folder, 'middle.log');
         assert.strictEqual(refused.status, 1);
@@ -929,7 +934,8 @@ async function main() {
         for (const [given, name] of [['other.json', 'other.json'], ['.', 'workflow.json']]) {
             const folder = folderWith({ 'other.json': '' });
             fs.symlinkSync('other.json', path.join(folder, 'workflow.json'));
-            hflowRun(folder, { '<workflow_dir_or_file>': given, '--persist': true });
+            const run = hflowRun(folder, { '<workflow_dir_or_file>': given, '--persist': true });
+            assert.strictEqual(run.file, name); // as given, not resolved
             const { file, config } = recover(folder, lastLog(folder));
             assert.deepStrictEqual([file, config.workdir], [path.join(folder, name), folder]);
         }

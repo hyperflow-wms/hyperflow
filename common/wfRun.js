@@ -106,7 +106,9 @@ function hflowRun(opts, runCb) {
     }
 
     wfDirFull = pathtool.resolve(wfpath);
-    wffile = recoveryMode && recoveryData.wffile || pathtool.resolve(wffile); // not every journal names the file
+    if (recoveryMode && recoveryData.wffile) { // not every journal names the file
+        wffile = recoveryData.wffile;
+    }
 
     // Read workflow configuration files if exist
     // all files matching pattern `workflow.config[.name].json` will be matched
@@ -191,7 +193,7 @@ function hflowRun(opts, runCb) {
             }
 
             // we persist the full workflow directory path, execution options used to run the workflow, and the workflow file
-            engine.eventServer.emit('persist', ["info", wfDirFull, JSON.stringify(opts), wffile]);
+            engine.eventServer.emit('persist', ["info", wfDirFull, JSON.stringify(opts), pathtool.resolve(wffile)]);
 
             engine.runInstance(function(err) {
                 clog.info("Wf id="+wfId);
@@ -226,13 +228,18 @@ function hflowRun(opts, runCb) {
 
 function readRecoveryData(recoveryFile) {
     var recoveryData = { 'input': [], 'outputs': {}, 'settings': {} };
-    var text = fs.readFileSync(recoveryFile, 'utf8'),
-        end = text.lastIndexOf('\n') + 1;
-    if (end < text.length) { // the run was killed, or the disk was full, while it wrote the last entry
-        clog.warn("Ignoring the incomplete last entry of", recoveryFile);
-    }
-    var persistLog = text.slice(0, end).trim().split('\n');
+    var text = fs.readFileSync(recoveryFile, 'utf8');
+    var persistLog = text.trim().split('\n');
     var opts;
+
+    if (!text.endsWith('\n')) { // the run was killed, or the disk was full, while it wrote the last entry
+        try {
+            JSON.parse(persistLog.at(-1));
+        } catch (err) {
+            clog.warn("Ignoring the incomplete last entry of", recoveryFile);
+            persistLog.pop();
+        }
+    }
 
     persistLog.forEach((entry, index) => persistLog[index] = JSON.parse(entry));
     persistLog.forEach(function(plogentry) {
