@@ -63,7 +63,6 @@ function hflowStartServer() {
 **  '--provenance-output': (string/null) -- path to file where provenance should be saved (defaults to 'provenance_log.txt')
 **  '--var': (array of strings) -- some {{vars}} can be passed using this array
 **  '-p': (true/false) -- if true, load plugin modules
-**  '-s': (true/false) -- if true, initial signals to all workflow inputs will be sent (obsolete)
 **  recover: (true/false) -- if true, this is a recovery mode (workflow is replayed from a recovery file)
 **  '<persistence-log>': (string/null) -- name/path to the recovery file (must be set if 'recover' is true)
 **  '<plugin_module_name>': (array of strings) -- array of plugin modules to be loaded
@@ -80,17 +79,19 @@ function hflowRun(opts, runCb) {
         recoveryData, 
         wfDirFull; // logged in the persistence journal
 
-    var wfVars = readVars([], opts['--var']);
-
     if (opts['-p']) {
         opts['<plugin_module_name>'].forEach((plugin_name) => load_plugin(plugins, plugin_name));
     }
 
     if (opts.recover) {
+        let recoverVars = opts['--var'];
         [ recoveryData, opts ] = readRecoveryData(opts['<persistence-log>']);
+        opts['--var'] = [].concat(opts['--var'] || [], recoverVars || []); // a later value replaces an earlier one
         clog.debug(recoveryData, opts);
         recoveryMode = true;
     }
+
+    var wfVars = readVars([], opts['--var']);
 
     // Find path to 'workflow.json'. If this is recovery, full wf dir path was already read from the journal
     var wfpath = recoveryMode ? recoveryData.wfDirFull: opts['<workflow_dir_or_file>'], 
@@ -105,6 +106,7 @@ function hflowRun(opts, runCb) {
     }
 
     wfDirFull = pathtool.resolve(wfpath);
+    wffile = recoveryMode && recoveryData.wffile || pathtool.resolve(wffile); // not every journal names the file
 
     // Read workflow configuration files if exist
     // all files matching pattern `workflow.config[.name].json` will be matched
@@ -188,19 +190,11 @@ function hflowRun(opts, runCb) {
                 engine.eventServer.on('persist', logTo(persistlog));
             }
 
-            // we persist the full workflow directory path and execution options used to run the workflow
-            engine.eventServer.emit('persist', ["info", wfDirFull, JSON.stringify(opts)]);
+            // we persist the full workflow directory path, execution options used to run the workflow, and the workflow file
+            engine.eventServer.emit('persist', ["info", wfDirFull, JSON.stringify(opts), wffile]);
 
             engine.runInstance(function(err) {
                 clog.info("Wf id="+wfId);
-                if (opts['-s']) {
-                    // Flag -s is present: send all input signals to the workflow -> start execution
-                    wflib.getWfIns(wfId, false, function(err, wfIns) {
-                        engine.wflib.getSignalInfo(wfId, wfIns, function(err, sigs) {
-                            engine.emitSignals(sigs);
-                        });
-                    });
-                }
                 cb(engine);
             });
         });
@@ -232,17 +226,22 @@ function hflowRun(opts, runCb) {
 
 function readRecoveryData(recoveryFile) {
     var recoveryData = { 'input': [], 'outputs': {}, 'settings': {} };
-    var persistLog = fs.readFileSync(recoveryFile, 'utf8').toString().trim().split('\n');
+    var text = fs.readFileSync(recoveryFile, 'utf8'),
+        end = text.lastIndexOf('\n') + 1;
+    if (end < text.length) { // the run was killed, or the disk was full, while it wrote the last entry
+        clog.warn("Ignoring the incomplete last entry of", recoveryFile);
+    }
+    var persistLog = text.slice(0, end).trim().split('\n');
     var opts;
 
     persistLog.forEach((entry, index) => persistLog[index] = JSON.parse(entry));
     persistLog.forEach(function(plogentry) {
         let entry = plogentry['1'];
         let settings = plogentry['2'];
-        if (entry[0] == 'info') { // full wf dir path and command line options
+        if (entry[0] == 'info') { // full wf dir path, command line options and workflow file
             recoveryData.wfDirFull = entry[1]; 
+            recoveryData.wffile = entry[3];
             opts = JSON.parse(entry[2]); // we recover command line options used to run the workflow
-            opts.s = false; // option 's' shold never be true when recovering (to be removed altogether)
         } else if (entry[0] == 'input') {
             var sigData = entry[2];
             delete sigData.sigIdx;
