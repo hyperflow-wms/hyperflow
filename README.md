@@ -204,7 +204,9 @@ Workflows can be run through the HyperFlow server as follows:
 hflow run --submit=<hyperflow_server_url> <workflow_dir>
 ```
 
-Currently `<workflow_dir>` must be a local directory accessbile by the server. This allows running multiple workflows (concurrently) using the same instance of the HyperFlow engine.
+Currently `<workflow_dir>` must be a local directory accessible by the server.
+
+Use one server for each workflow. The server process ends when the first workflow finishes, and other workflows that are still running are lost without an error. A workflow file with an error also ends the server.
 
 ## Releasing
 The maintainer releases from `master`:

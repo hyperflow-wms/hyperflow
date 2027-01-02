@@ -211,6 +211,7 @@ var ProcLogic = function() {
 
     this.invokeFunction = function(cb) {
         var proc = this, emul = proc.engine.emulate;
+        var firingId = proc.firingId; // the next firing can begin before the function has finished
         var asyncInvocation = false;
         var funcIns = [], funcOuts = [];
 
@@ -332,7 +333,7 @@ var ProcLogic = function() {
                             // --> TODO: make a function for adding metadata to a signal 
                             outsArray[i]["_id"] = +funcOuts[i];
                             outsArray[i]["source"] = +proc.procId;
-                            outsArray[i]["firingId"] = +proc.firingId;
+                            outsArray[i]["firingId"] = +firingId;
                         });        
                     }                    
                     if (ins == null) {
@@ -350,7 +351,7 @@ var ProcLogic = function() {
                     //if (!options || !options.recovered) {
                         proc.engine.eventServer.emit("persist", 
                             // FIXME: insArray only added for testing "pregel" algorithm
-                            ["fired", proc.appId, proc.procId, proc.firingId, outsArray, insArray]);
+                            ["fired", proc.appId, proc.procId, firingId, outsArray, insArray]);
                     //}
                     err ? cb(err): cb(null, outs, asyncInvocation, funcIns, funcOuts);
                 }

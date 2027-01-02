@@ -5,16 +5,20 @@
  * single files: an error, a broken or a stalled connection. To interrupt a
  * fetch, the module runs in a child process, which is killed when the server
  * sees the request for a certain file, or when files are half done.
+ * The last tests check the usage text of bin/hflow.js, which has that command,
+ * the logs that common/wfRun.js writes for 'hflow run' and reads for 'hflow
+ * recover', and the log entry that engine2/process.js makes for a finished task.
  * Self-contained: needs no installed dependencies and no network.
  * Run with:  node tests/fetchDataset.js
  */
 const assert = require('assert');
 const { createHash } = require('crypto');
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const dns = require('dns');
 const { once } = require('events');
 const fs = require('fs');
 const http = require('http');
+const Module = require('module');
 const net = require('net');
 const os = require('os');
 const path = require('path');
@@ -828,6 +832,156 @@ async function main() {
             assert.deepStrictEqual(requests, [DESCRIPTION]);
         });
     }
+
+    // ---- the usage text ----
+
+    // docopt refuses valid commands when a > is missing. The file is read as text, since running it
+    // needs docopt.
+    await test('in the usage text of bin/hflow.js, each < has its > in the same line', () => {
+        const program = fs.readFileSync(path.join(__dirname, '..', 'bin', 'hflow.js'), 'utf8');
+        const usage = program.match(/var doc = "([^"]*)"/)[1];
+        const wrong = usage.split('\n').filter((line) => /[<>]/.test(line.replace(/<[^<>]*>/g, '')));
+        assert.deepStrictEqual(wrong, []);
+    });
+
+    // ---- the logs of hflow run and hflow recover ----
+
+    // Runs a workflow with the real common/wfRun.js. The modules that need installed packages have
+    // stand-ins. That of the engine prints what it and createInstanceFromFile received, emits three
+    // events for each log and ends after endMs.
+    const RUN = `
+        const Module = require('module'), { EventEmitter } = require('events'), load = Module._load;
+        const [wfRun, opts, endMs] = process.argv.slice(1);
+        const received = {}, events = new EventEmitter();
+        const standIns = {
+            redis: { createClient: () => ({ select: (db, done) => done() }) },
+            glob: { sync: () => [] },
+            '../wflib': { init: () => ({ createInstanceFromFile: (file, url, { vars }, done) => {
+                Object.assign(received, { file, vars });
+                done(null, 1, {});
+            } }) },
+            '../engine2': function(config, wflib, wfId, done) {
+                // as in eventlog/index.js, a listener gets the time first
+                this.eventServer = { on: (...args) => events.on(...args), emit: (log, event) => events.emit(log, 'time', event) };
+                this.runInstance = () => {
+                    console.log(JSON.stringify({ ...received, config }));
+                    for (const n of [1, 2, 3]) {
+                        for (const log of ['persist', 'prov']) this.eventServer.emit(log, [log, n]);
+                    }
+                    if (endMs === '0') this.syncCb();
+                    else setTimeout(this.syncCb, endMs);
+                };
+                setImmediate(done);
+            },
+        };
+        Module._load = function(request, parent) {
+            return parent && parent.filename === wfRun && standIns[request] || load.apply(this, arguments);
+        };
+        require(wfRun).hflowRun(JSON.parse(opts));`;
+
+    // Returns the exit code, the error output and, of a run that succeeded, what the stand-ins received.
+    // HF_VAR_ variables of the caller would change the variables of the workflow and the messages.
+    function hflowRun(folder, opts, endMs = 0) {
+        const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('HF_VAR_')));
+        const { status, stdout, stderr } = spawnSync(process.execPath,
+            ['-e', RUN, path.join(__dirname, '..', 'common', 'wfRun.js'), JSON.stringify(opts), String(endMs)],
+            { cwd: folder, env, encoding: 'utf8', timeout: 30000 });
+        return { status, stderr, ...(status === 0 && JSON.parse(stdout.trim().split('\n').at(-1))) };
+    }
+    const recover = (folder, log, vars) =>
+        hflowRun(folder, { recover: true, '<persistence-log>': log, '--var': vars });
+    const entry = (...event) => JSON.stringify({ 0: 'time', 1: event }) + '\n';
+    // The name of the newest persistence log.
+    const lastLog = (folder) => fs.readdirSync(folder).filter((name) => /^wf\.[\d-]+\.log$/.test(name)).sort().at(-1);
+
+    // Each log has to hold exactly its own events, in order.
+    function writesLogs(options, endMs) {
+        const folder = folderWith({ 'workflow.json': '' });
+        const opts = { '<workflow_dir_or_file>': folder, ...options };
+        const { status, stderr } = hflowRun(folder, opts, endMs);
+        assert.strictEqual(status, 0, stderr);
+        const entries = (log) => [1, 2, 3].map((n) => entry(log, n)).join('');
+        const info = entry('info', folder, JSON.stringify(opts), path.join(folder, 'workflow.json'));
+        assert.deepStrictEqual(listing(folder), {
+            'workflow.json': '',
+            [lastLog(folder)]: info + entries('persist'),
+            ...(options['--log-provenance'] && { 'provenance_log.txt': entries('prov') }),
+        });
+    }
+    await test('hflow run with both logs: each has exactly its own entries, in order', () =>
+        writesLogs({ '--persist': true, '--log-provenance': true }, 200));
+    await test('hflow run that ends right after the last entries: the log has all entries', () =>
+        writesLogs({ '--persist': true }, 0));
+
+    await test('hflow recover drops half an entry at the end of the log, not a whole one, and refuses one in the middle', () => {
+        const folder = folderWith({}), half = entry('fired', 1, 2, 4, ['lost']).slice(0, -5);
+        const log = entry('info', folder, '{}') + entry('fired', 1, 2, 3, ['kept']);
+        fs.writeFileSync(path.join(folder, 'end.log'), log + half);
+        const { status, stderr, config } = recover(folder, 'end.log');
+        assert.strictEqual(status, 0, stderr);
+        assert.deepStrictEqual(config.recoveryData.outputs, { '2_3': ['kept'] });
+        assert.match(stderr, /^.*end\.log.*\n$/); // one line
+        fs.writeFileSync(path.join(folder, 'whole.log'), log + entry('fired', 1, 2, 4, ['last']).trimEnd());
+        const whole = recover(folder, 'whole.log');
+        assert.deepStrictEqual([whole.stderr, whole.config.recoveryData.outputs], ['', { '2_3': ['kept'], '2_4': ['last'] }]);
+        fs.writeFileSync(path.join(folder, 'middle.log'), log + half + '\n' + entry('fired', 1, 2, 5, ['later']));
+        const refused = recover(folder, 'middle.log');
+        assert.strictEqual(refused.status, 1);
+        assert.match(refused.stderr, /SyntaxError/);
+    });
+
+    await test('hflow recover opens the workflow file of the run, or workflow.json if the log names none', () => {
+        for (const [given, name] of [['other.json', 'other.json'], ['.', 'workflow.json']]) {
+            const folder = folderWith({ 'other.json': '' });
+            fs.symlinkSync('other.json', path.join(folder, 'workflow.json'));
+            const run = hflowRun(folder, { '<workflow_dir_or_file>': given, '--persist': true });
+            assert.strictEqual(run.file, name); // as given, not resolved
+            const { file, config } = recover(folder, lastLog(folder));
+            assert.deepStrictEqual([file, config.workdir], [path.join(folder, name), folder]);
+        }
+        const folder = folderWith({ 'run.log': '' });
+        fs.writeFileSync(path.join(folder, 'run.log'), entry('info', folder, '{}'));
+        assert.strictEqual(recover(folder, 'run.log').file, path.join(folder, 'workflow.json'));
+    });
+
+    await test('hflow recover has the variables of the run and its own, which win, and so has the next one', () => {
+        const folder = folderWith({});
+        const has = ({ vars }, a, b) => assert.deepStrictEqual([vars.a, vars.b], [a, b]);
+        hflowRun(folder, { '<workflow_dir_or_file>': folder, '--persist': true, '--var': ['a=1', 'b=1'] });
+        has(recover(folder, lastLog(folder), ['b=2']), '1', '2');
+        has(recover(folder, lastLog(folder)), '1', '2');
+        fs.writeFileSync(path.join(folder, 'run.log'), entry('info', folder, '{}'));
+        has(recover(folder, 'run.log', ['b=2']), undefined, '2');
+    });
+
+    await test('two firings overlap, the second finishes first: each log entry has the id of its own firing', () => {
+        const load = Module._load;
+        Module._load = function(request) {
+            return ['async', 'log4js'].includes(request) ? {} : load.apply(this, arguments);
+        };
+        let ProcLogic;
+        try {
+            ({ ProcLogic } = require('../engine2/process.js'));
+        } finally {
+            Module._load = load;
+        }
+        const proc = new ProcLogic(), events = [], finish = {};
+        Object.assign(proc, {
+            appId: 1, procId: 2, outs: [5], fullInfo: { cinset: {}, coutset: {} },
+            engine: { eventServer: { emit: (log, event) => events.push(event) } },
+            wflib: { invokeProcFunction: (appId, procId, firingId, ...rest) => {
+                finish[firingId] = () => rest.at(-1)(null, [], [{ data: ['result ' + firingId] }]);
+            } },
+        });
+        for (const id of [3, 4]) {
+            proc.firingId = id;
+            proc.invokeFunction(() => {});
+        }
+        finish[4]();
+        finish[3]();
+        assert.deepStrictEqual(events, [4, 3].map((id) =>
+            ['fired', 1, 2, id, [{ data: ['result ' + id], _id: 5, source: 2, firingId: id }], []]));
+    });
 
     process.exit(failed ? 1 : 0);
 }
